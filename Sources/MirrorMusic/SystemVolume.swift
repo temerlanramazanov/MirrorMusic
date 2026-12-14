@@ -30,6 +30,34 @@ enum SystemVolume {
         return Double(vol)
     }
 
+    private static var muteAddress = AudioObjectPropertyAddress(
+        mSelector: kAudioDevicePropertyMute,
+        mScope: kAudioDevicePropertyScopeOutput,
+        mElement: kAudioObjectPropertyElementMain)
+
+    /// Включено ли «без звука» (кнопка на клавиатуре). nil — у устройства нет такого флага.
+    static func muted() -> Bool? {
+        guard let dev = outputDevice() else { return nil }
+        var v = UInt32(0)
+        var size = UInt32(MemoryLayout<UInt32>.size)
+        var addr = muteAddress
+        guard AudioObjectHasProperty(dev, &addr),
+              AudioObjectGetPropertyData(dev, &addr, 0, nil, &size, &v) == noErr else { return nil }
+        return v != 0
+    }
+
+    /// false — у устройства нельзя выключить звук.
+    @discardableResult
+    static func setMuted(_ on: Bool) -> Bool {
+        guard let dev = outputDevice() else { return false }
+        var v = UInt32(on ? 1 : 0)
+        var addr = muteAddress
+        var settable = DarwinBoolean(false)
+        guard AudioObjectHasProperty(dev, &addr),
+              AudioObjectIsPropertySettable(dev, &addr, &settable) == noErr, settable.boolValue else { return false }
+        return AudioObjectSetPropertyData(dev, &addr, 0, nil, UInt32(MemoryLayout<UInt32>.size), &v) == noErr
+    }
+
     static func set(_ value: Double) {
         guard let dev = outputDevice() else { return }
         var vol = Float32(min(1, max(0, value)))

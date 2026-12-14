@@ -83,6 +83,9 @@ final class SyncEngine: ObservableObject {
     private var checkCorrection = false
     private var diagRaw: [Double] = []
     private var slowReads = 0
+    /// Звук заглушён через плеер, потому что у устройства нет системного «без звука».
+    private var mutedViaApp = false
+    private var volumeBeforeMute: Double?
     private var seeks = 0
     private var lastDiag: TimeInterval = 0
 
@@ -227,6 +230,7 @@ final class SyncEngine: ObservableObject {
         do {
             (local, stamp, readTime) = try await ym.state()
             local.systemVolume = SystemVolume.get()
+            local.systemMuted = SystemVolume.muted()
         } catch {
             ym.cdp.disconnect()
             self.local = nil
@@ -309,6 +313,7 @@ final class SyncEngine: ObservableObject {
         if L.playing && L.status == "playing" { expected += max(0, leaderNow - leaderStamp) }
         expected += offsetMs / 1000
 
+        sendDiag(peer: peer, now: now)
         let inSync = local.trackId == L.trackId && local.playing == L.playing
         if inSync {
             syncedTrack = local.trackId
@@ -429,12 +434,12 @@ final class SyncEngine: ObservableObject {
 
     /// Раз в секунду отправляем ведущему сводку замеров (он пишет её в журнал).
     private func sendDiag(peer: Peer, now: TimeInterval) {
-        guard now - lastDiag >= 1, !diagRaw.isEmpty else { return }
+        guard now - lastDiag >= 1 else { return }
         lastDiag = now
-        let ms = diagRaw.map { $0 * 1000 }
-        let line = String(format: "raw %.0f…%.0f smooth %@ rate %.3f shift %.0f rtt %.1f off %.1f seeks %d slow %d",
+        let ms = diagRaw.isEmpty ? [0.0] : diagRaw.map { $0 * 1000 }
+        let line = String(format: "raw %.0f…%.0f smooth %@ rate %.3f shift %.0f rtt %.1f off %.1f seeks %d slow %d muted %@",
                           ms.min()!, ms.max()!, driftMs.map { String(format: "%.0f", $0) } ?? "-",
-                          rate, rateShift * 1000, peer.bestRTT * 1000, peer.clockOffset * 1000, seeks, slowReads)
+                          rate, rateShift * 1000, peer.bestRTT * 1000, peer.clockOffset * 1000, seeks, slowReads, SystemVolume.muted().map { $0 ? "yes" : "no" } ?? "n/a")
         diagRaw.removeAll()
         link.send(Message(kind: .diag, diag: line), to: peer)
     }
@@ -450,9 +455,22 @@ final class SyncEngine: ObservableObject {
         if syncSystemVolume, let target = L.systemVolume, let mine = local.systemVolume, abs(target - mine) > 0.005 {
             SystemVolume.set(target)
         }
-        if syncAppVolume, let target = L.volume, let mine = local.volume, abs(target - mine) > 0.005 {
-            try? await ym.setVolume(target)
+        // «Без звука» на клавиатуре — отдельный флаг, громкость при нём не меняется.
+        if syncSystemVolume, let target = L.systemMuted, target != (local.systemMuted ?? false) {
+            if !SystemVolume.setMuted(target) {
+                // У этого устройства (например, некоторых колонок) нет флага — глушим плеер.
+                mutedViaApp = target
+            }
         }
+        if let m = L.systemMuted, !m, mutedViaApp { mutedViaApp = false }
+        let appTarget = mutedViaApp ? 0 : (syncAppVolume ? L.volume : nil)
+        if let target = appTarget, let mine = local.volume, abs(target - mine) > 0.005 {
+            try? await ym.setVolume(target)
+        } else if !mutedViaApp, !syncAppVolume, let restore = volumeBeforeMute, let mine = local.volume, mine == 0 {
+            try? await ym.setVolume(restore)
+        }
+        if mutedViaApp, volumeBeforeMute == nil { volumeBeforeMute = local.volume }
+        if !mutedViaApp, local.volume ?? 0 > 0 { volumeBeforeMute = nil }
     }
 
     /// Изменение пришло от пользователя на этом маке, а не от ведущего и не от автоперехода.

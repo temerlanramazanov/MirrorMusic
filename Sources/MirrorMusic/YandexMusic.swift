@@ -13,6 +13,7 @@ struct PlayerState: Codable, Equatable {
     var volume: Double?
     /// Системная громкость мака, 0…1 (заполняет Mirror Music, не плеер).
     var systemVolume: Double?
+    var systemMuted: Bool?
     /// Скорость воспроизведения (1 = обычная).
     var speed: Double?
 }

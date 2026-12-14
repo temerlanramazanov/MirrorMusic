@@ -77,26 +77,44 @@ final class PeerLink {
     var onPeersChanged: (() -> Void)?
 
     func start() {
+        startListener(fixedPort: true)
         let params = NWParameters.tcp
         params.includePeerToPeer = true
-        if let l = (try? NWListener(using: params, on: Self.port)) ?? (try? NWListener(using: params)) {
-            l.service = NWListener.Service(name: myId, type: Self.serviceType)
-            l.newConnectionHandler = { [weak self] conn in
-                Task { @MainActor in self?.adopt(conn) }
-            }
-            l.stateUpdateHandler = { state in
-                if case .failed = state { Task { @MainActor [weak self] in self?.restart() } }
-            }
-            l.start(queue: .main)
-            listener = l
-        }
-
         let b = NWBrowser(for: .bonjour(type: Self.serviceType, domain: nil), using: params)
+        b.stateUpdateHandler = { state in Log.write("browser: \(state)") }
         b.browseResultsChangedHandler = { [weak self] results, _ in
+            Log.write("browser results: \(results.map { "\($0.endpoint)" })")
             Task { @MainActor in self?.handle(results) }
         }
         b.start(queue: .main)
         browser = b
+    }
+
+    /// Слушаем порт 47123 (для подключения по IP); если он занят — любой свободный.
+    private func startListener(fixedPort: Bool) {
+        listener?.cancel()
+        let params = NWParameters.tcp
+        params.includePeerToPeer = true
+        let made = fixedPort ? try? NWListener(using: params, on: Self.port) : try? NWListener(using: params)
+        guard let l = made else {
+            if fixedPort { startListener(fixedPort: false) }
+            return
+        }
+        l.service = NWListener.Service(name: myId, type: Self.serviceType)
+        l.newConnectionHandler = { [weak self] conn in
+            Task { @MainActor in self?.adopt(conn) }
+        }
+        l.stateUpdateHandler = { state in
+            Log.write("listener: \(state) port=\(String(describing: l.port))")
+            if case .failed = state {
+                Task { @MainActor [weak self] in
+                    try? await Task.sleep(for: .seconds(1))
+                    self?.startListener(fixedPort: false)
+                }
+            }
+        }
+        l.start(queue: .main)
+        listener = l
     }
 
     /// Подключение напрямую по IP (если Bonjour не работает в этой сети).
@@ -109,22 +127,22 @@ final class PeerLink {
 
     var connectedReady: Bool { peers.contains { $0.ready && $0.remoteId != nil } }
 
-    private func restart() {
-        listener?.cancel(); browser?.cancel()
-        listener = nil; browser = nil
-        Task { @MainActor in
-            try? await Task.sleep(for: .seconds(2))
-            self.start()
-        }
-    }
-
     private var dialed: Set<String> = []
 
+    private var lastResults: Set<NWBrowser.Result> = []
+
+    /// Повторная попытка подключиться к найденным через Bonjour макам, если связи нет.
+    func retryIfDisconnected() {
+        handle(lastResults) // подключается только к тем, с кем ещё нет связи
+    }
+
     private func handle(_ results: Set<NWBrowser.Result>) {
+        lastResults = results
         for r in results {
             guard case let .service(name, _, _, _) = r.endpoint else { continue }
             // Соединение открывает тот, у кого id меньше, — чтобы не было двух дублей.
-            guard name != myId, myId < name, !dialed.contains(name) else { continue }
+            guard name != myId, myId < name, !dialed.contains(name),
+                  !peers.contains(where: { $0.remoteId == name }) else { continue }
             dialed.insert(name)
             let conn = NWConnection(to: r.endpoint, using: .tcp)
             adopt(conn, remoteId: name)
@@ -136,6 +154,7 @@ final class PeerLink {
         peer.manualHost = manualHost
         peers.append(peer)
         conn.stateUpdateHandler = { [weak self, weak peer] state in
+            Log.write("conn \(conn.endpoint): \(state)")
             Task { @MainActor in
                 guard let self, let peer else { return }
                 switch state {
@@ -151,12 +170,19 @@ final class PeerLink {
         }
         receive(peer)
         conn.start(queue: .main)
+        // Соединение, которое не поднялось за 5 секунд, закрываем, чтобы попробовать снова.
+        Task { @MainActor [weak self, weak peer] in
+            try? await Task.sleep(for: .seconds(5))
+            guard let self, let peer, !peer.ready, self.peers.contains(where: { $0 === peer }) else { return }
+            self.drop(peer, remoteId: remoteId)
+        }
     }
 
     private func drop(_ peer: Peer, remoteId: String?) {
+        Log.write("drop \(peer.connection.endpoint) remote=\(peer.remoteId ?? "?")")
         peer.connection.cancel()
         peers.removeAll { $0 === peer }
-        if let remoteId { dialed.remove(remoteId) }
+        if let r = remoteId ?? peer.remoteId { dialed.remove(r) }
         onPeersChanged?()
     }
 
@@ -167,8 +193,7 @@ final class PeerLink {
                 if let data { for m in peer.feed(data) { self.dispatch(m, from: peer) } }
                 if done || error != nil {
                     peer.connection.cancel()
-                    self.peers.removeAll { $0 === peer }
-                    self.onPeersChanged?()
+                    self.drop(peer, remoteId: nil)
                 } else {
                     self.receive(peer)
                 }
@@ -179,6 +204,7 @@ final class PeerLink {
     private func dispatch(_ m: Message, from peer: Peer) {
         switch m.kind {
         case .hello:
+            Log.write("hello from \(m.name ?? "?") id=\(m.peerId ?? "?") version=\(m.version ?? 0)")
             if m.peerId == myId { peer.connection.cancel(); return } // подключились сами к себе
             // Одно и то же устройство могло подключиться и через Bonjour, и по IP — лишнее соединение закрываем.
             if let rid = m.peerId, peers.contains(where: { $0 !== peer && $0.remoteId == rid }) {

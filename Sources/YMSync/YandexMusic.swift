@@ -9,6 +9,10 @@ struct PlayerState: Codable, Equatable {
     var duration: Double
     var playing: Bool
     var status: String?
+    /// Ползунок громкости в Яндекс Музыке, 0…1.
+    var volume: Double?
+    /// Системная громкость мака, 0…1 (заполняет YMSync, не плеер).
+    var systemVolume: Double?
 }
 
 enum YMError: LocalizedError {
@@ -187,6 +191,7 @@ final class YandexMusic {
 
     func resume() async throws { _ = try await cdp.eval(call("window.__ymSync.resume()")) }
     func pause() async throws { _ = try await cdp.eval(call("window.__ymSync.pause()")) }
+    func setVolume(_ v: Double) async throws { _ = try await cdp.eval(call("window.__ymSync.setVolume(\(v))")) }
 
     /// Запускает (или перезапускает) Яндекс Музыку с открытым локальным портом DevTools.
     func launchWithSync() async throws {

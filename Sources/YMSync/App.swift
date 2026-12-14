@@ -81,6 +81,9 @@ struct MenuView: View {
 
             Toggle("Управлять с любого Mac", isOn: $engine.twoWay)
                 .help("Если на ведомом переключить трек или нажать паузу, он сам станет ведущим")
+            Text("Громкость как у ведущего:").font(.caption)
+            Toggle("Ползунок в Яндекс Музыке", isOn: $engine.syncAppVolume)
+            Toggle("Системная громкость Mac", isOn: $engine.syncSystemVolume)
             Toggle("Запускать Яндекс Музыку автоматически", isOn: $engine.autoLaunch)
 
             VStack(alignment: .leading, spacing: 2) {

@@ -21,6 +21,8 @@ final class SyncEngine: ObservableObject {
     @Published var offsetMs = SyncEngine.load("offsetMs", 0.0) { didSet { save("offsetMs", offsetMs) } }
     @Published var thresholdMs = SyncEngine.load("thresholdMs", 100.0) { didSet { save("thresholdMs", thresholdMs) } }
     @Published var manualHost = SyncEngine.load("manualHost", "") { didSet { save("manualHost", manualHost) } }
+    @Published var syncAppVolume = SyncEngine.load("syncAppVolume", true) { didSet { save("syncAppVolume", syncAppVolume) } }
+    @Published var syncSystemVolume = SyncEngine.load("syncSystemVolume", true) { didSet { save("syncSystemVolume", syncSystemVolume) } }
     @Published var autoLaunch = SyncEngine.load("autoLaunch", true) { didSet { save("autoLaunch", autoLaunch) } }
 
     private static func load<T>(_ key: String, _ def: T) -> T {
@@ -68,6 +70,7 @@ final class SyncEngine: ObservableObject {
         role = Role(rawValue: UserDefaults.standard.string(forKey: "role") ?? "") ?? .follower
         link.onMessage = { [weak self] m, p in self?.handle(m, from: p) }
         link.onPeersChanged = { [weak self] in self?.peersChanged() }
+        Log.write("start version=\(Updater.version) path=\(Bundle.main.bundlePath)")
         link.start()
         Timer.scheduledTimer(withTimeInterval: 0.2, repeats: true) { [weak self] _ in
             Task { @MainActor in await self?.tick() }
@@ -156,6 +159,7 @@ final class SyncEngine: ObservableObject {
             // У пира старая версия — отправляем ему свою.
             if peer.version < Updater.version, let pkg = Updater.package() {
                 updateStatus = "Отправляю обновление на «\(peer.name)»…"
+                Log.write("sending update to \(peer.name)")
                 link.send(Message(kind: .update, version: Updater.version, blob: pkg.zip, sig: pkg.sig), to: peer)
             }
         case .update:
@@ -188,9 +192,10 @@ final class SyncEngine: ObservableObject {
             lastPing = now
             link.pingAll()
         }
-        if now - lastManualDial > 5, !manualHost.isEmpty, !link.connectedReady {
+        if now - lastManualDial > 5 {
             lastManualDial = now
-            link.connectManually(host: manualHost)
+            if !manualHost.isEmpty, !link.connectedReady { link.connectManually(host: manualHost) }
+            link.retryIfDisconnected()
         }
 
         if debug, now - lastDebug > 2 {
@@ -200,9 +205,10 @@ final class SyncEngine: ObservableObject {
 
         guard await ensureConnected() else { return }
 
-        let local: PlayerState, stamp: TimeInterval
+        var local: PlayerState, stamp: TimeInterval
         do {
             (local, stamp) = try await ym.state()
+            local.systemVolume = SystemVolume.get()
         } catch {
             ym.cdp.disconnect()
             self.local = nil
@@ -220,6 +226,7 @@ final class SyncEngine: ObservableObject {
             driftMs = nil
             link.broadcast(Message(kind: .state, state: local, stamp: stamp))
         case .follower:
+            await followVolume(local: local)
             await follow(local: local, stamp: stamp)
         }
     }
@@ -328,6 +335,17 @@ final class SyncEngine: ObservableObject {
             lastError = nil
         } catch {
             lastError = error.localizedDescription
+        }
+    }
+
+    /// Громкость повторяем за ведущим (ползунок Яндекс Музыки и системную).
+    private func followVolume(local: PlayerState) async {
+        guard let L = leader, Clock.now - leaderReceivedAt < 3 else { return }
+        if syncSystemVolume, let target = L.systemVolume, let mine = local.systemVolume, abs(target - mine) > 0.005 {
+            SystemVolume.set(target)
+        }
+        if syncAppVolume, let target = L.volume, let mine = local.volume, abs(target - mine) > 0.005 {
+            try? await ym.setVolume(target)
         }
     }
 

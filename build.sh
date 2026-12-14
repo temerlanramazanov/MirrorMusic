@@ -47,7 +47,14 @@ cat > "$APP/Contents/Info.plist" <<PLIST
 </dict>
 </plist>
 PLIST
-codesign --force --deep --sign - "$APP"
+# Подпись постоянным сертификатом (tools/make-cert.sh), иначе ad-hoc.
+IDENTITY=$(security find-identity -p codesigning | awk '/"YMSync Signing"/ {print $2; exit}')
+if [ -n "$IDENTITY" ]; then
+  codesign --force --deep --sign "$IDENTITY" "$APP"
+else
+  echo "Нет сертификата YMSync Signing: подписываю ad-hoc (запусти tools/make-cert.sh)"
+  codesign --force --deep --sign - "$APP"
+fi
 
 # Пакет обновления: zip + подпись.
 rm -f build/YMSync.zip build/YMSync.sig

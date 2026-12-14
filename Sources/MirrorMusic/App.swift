@@ -2,14 +2,14 @@ import ServiceManagement
 import SwiftUI
 
 @main
-struct YMSyncApp: App {
+struct MirrorMusicApp: App {
     @StateObject private var engine = SyncEngine()
 
     var body: some Scene {
         MenuBarExtra {
             MenuView().environmentObject(engine)
         } label: {
-            Image(systemName: engine.menuIcon)
+            Image(nsImage: MenuBarIcon.image(dimmed: engine.role == .off))
         }
         .menuBarExtraStyle(.window)
     }
@@ -20,7 +20,7 @@ struct MenuView: View {
 
     var body: some View {
         VStack(alignment: .leading, spacing: 12) {
-            Text("YMSync").font(.headline)
+            Text("Mirror Music").font(.headline)
 
             // Яндекс Музыка
             VStack(alignment: .leading, spacing: 4) {
@@ -98,17 +98,18 @@ struct MenuView: View {
             }
 
             Divider()
-            Toggle("Запускать YMSync при входе", isOn: Binding(
+            Toggle("Запускать Mirror Music при входе", isOn: Binding(
                 get: { SMAppService.mainApp.status == .enabled },
                 set: { on in
                     try? on ? SMAppService.mainApp.register() : SMAppService.mainApp.unregister()
+                    UserDefaults.standard.set(on, forKey: "loginItemWanted")
                     engine.objectWillChange.send()
                 }))
             if let u = engine.updateStatus {
                 Text(u).font(.caption).foregroundStyle(.secondary)
             }
             if !Updater.canSelfUpdate {
-                Text("Перенеси YMSync в «Программы», иначе он не сможет обновляться.")
+                Text("Перенеси Mirror Music в «Программы», иначе он не сможет обновляться.")
                     .font(.caption).foregroundStyle(.orange)
             }
             HStack {
@@ -125,5 +126,26 @@ struct MenuView: View {
         guard t.isFinite, t >= 0 else { return "0:00" }
         let s = Int(t)
         return String(format: "%d:%02d", s / 60, s % 60)
+    }
+}
+
+/// Значок в строке меню: три полосы и их отражение (шаблонная картинка, сама красится под тему).
+enum MenuBarIcon {
+    static func image(dimmed: Bool) -> NSImage {
+        let img = NSImage(size: NSSize(width: 18, height: 18), flipped: true) { _ in
+            let w: CGFloat = 3.4, axis: CGFloat = 9
+            let bars: [(CGFloat, CGFloat)] = [(4.6, 4), (9, 6.5), (13.4, 5)]
+            for (cx, h) in bars {
+                NSColor.black.withAlphaComponent(dimmed ? 0.45 : 1).setFill()
+                NSBezierPath(roundedRect: NSRect(x: cx - w / 2, y: axis - 0.8 - h, width: w, height: h),
+                             xRadius: w / 2, yRadius: w / 2).fill()
+                NSColor.black.withAlphaComponent(dimmed ? 0.2 : 0.4).setFill()
+                NSBezierPath(roundedRect: NSRect(x: cx - w / 2, y: axis + 0.8, width: w, height: h),
+                             xRadius: w / 2, yRadius: w / 2).fill()
+            }
+            return true
+        }
+        img.isTemplate = true
+        return img
     }
 }

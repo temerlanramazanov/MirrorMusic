@@ -1,3 +1,4 @@
+import AppKit
 import Foundation
 import SwiftUI
 
@@ -48,7 +49,7 @@ final class SyncEngine: ObservableObject {
     private var lastPing: TimeInterval = 0
     private var lastManualDial: TimeInterval = 0
     private var launchedOnce = false
-    private let debug = ProcessInfo.processInfo.environment["YMSYNC_DEBUG"] != nil
+    private let debug = ProcessInfo.processInfo.environment["MIRROR_DEBUG"] != nil
     private var lastDebug: TimeInterval = 0
 
     // Данные ведущего
@@ -67,6 +68,9 @@ final class SyncEngine: ObservableObject {
     private var seekLead: Double = 0.05
 
     init() {
+        if Updater.migrateBundleName() {
+            DispatchQueue.main.async { NSApp.terminate(nil) }
+        }
         role = Role(rawValue: UserDefaults.standard.string(forKey: "role") ?? "") ?? .follower
         link.onMessage = { [weak self] m, p in self?.handle(m, from: p) }
         link.onPeersChanged = { [weak self] in self?.peersChanged() }
@@ -74,14 +78,6 @@ final class SyncEngine: ObservableObject {
         link.start()
         Timer.scheduledTimer(withTimeInterval: 0.2, repeats: true) { [weak self] _ in
             Task { @MainActor in await self?.tick() }
-        }
-    }
-
-    var menuIcon: String {
-        switch role {
-        case .off: return "music.note"
-        case .leader: return "dot.radiowaves.left.and.right"
-        case .follower: return "antenna.radiowaves.left.and.right"
         }
     }
 

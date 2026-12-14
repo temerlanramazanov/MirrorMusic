@@ -2,9 +2,9 @@
 import PackageDescription
 
 let package = Package(
-    name: "YMSync",
+    name: "MirrorMusic",
     platforms: [.macOS(.v14)],
     targets: [
-        .executableTarget(name: "YMSync", path: "Sources/YMSync")
+        .executableTarget(name: "MirrorMusic", path: "Sources/MirrorMusic")
     ]
 )

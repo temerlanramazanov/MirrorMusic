@@ -11,7 +11,7 @@ struct PlayerState: Codable, Equatable {
     var status: String?
     /// Ползунок громкости в Яндекс Музыке, 0…1.
     var volume: Double?
-    /// Системная громкость мака, 0…1 (заполняет YMSync, не плеер).
+    /// Системная громкость мака, 0…1 (заполняет Mirror Music, не плеер).
     var systemVolume: Double?
 }
 

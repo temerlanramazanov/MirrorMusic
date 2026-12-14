@@ -61,7 +61,7 @@ final class Peer: Identifiable {
     }
 }
 
-/// Находит другие маки с YMSync в локальной сети (Bonjour) и держит с ними TCP-соединения.
+/// Находит другие маки с Mirror Music в локальной сети (Bonjour) и держит с ними TCP-соединения.
 @MainActor
 final class PeerLink {
     static let serviceType = "_ymsync._tcp"

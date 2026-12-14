@@ -1,4 +1,5 @@
 import AppKit
+import ServiceManagement
 import CryptoKit
 import Foundation
 
@@ -7,6 +8,8 @@ import Foundation
 /// Мак с более новой версией отправляет её пиру; тот проверяет подпись ключом
 /// из UpdateKey.swift, ставит новую версию на место старой и перезапускается.
 enum Updater {
+    static let appName = "Mirror Music.app"
+
     static var version: Int {
         Int(Bundle.main.infoDictionary?["CFBundleVersion"] as? String ?? "") ?? 0
     }
@@ -53,7 +56,7 @@ enum Updater {
             switch self {
             case .badSignature: return "Обновление отклонено: неверная подпись"
             case .notNewer: return "Обновление не новее текущей версии"
-            case .cannotReplace: return "Перенеси YMSync в «Программы», чтобы он мог обновляться"
+            case .cannotReplace: return "Перенеси Mirror Music в «Программы», чтобы он мог обновляться"
             case .badBundle: return "Повреждённый пакет обновления"
             }
         }
@@ -82,7 +85,11 @@ enum Updater {
         try unzip.run()
         unzip.waitUntilExit()
 
-        let newApp = tmp.appendingPathComponent("YMSync.app")
+        // В пакете может лежать как «Mirror Music.app», так и старое «YMSync.app».
+        guard let newAppName = try? fm.contentsOfDirectory(atPath: tmp.path).first(where: { $0.hasSuffix(".app") }) else {
+            throw UpdateError.badBundle
+        }
+        let newApp = tmp.appendingPathComponent(newAppName)
         guard unzip.terminationStatus == 0,
               let info = NSDictionary(contentsOf: newApp.appendingPathComponent("Contents/Info.plist")),
               info["CFBundleIdentifier"] as? String == Bundle.main.bundleIdentifier,
@@ -92,15 +99,47 @@ enum Updater {
         let script = """
         while kill -0 "$1" 2>/dev/null; do sleep 0.2; done
         rm -rf "$2.old"
-        mv "$2" "$2.old" && mv "$3" "$2" && rm -rf "$2.old"
-        xattr -dr com.apple.quarantine "$2" 2>/dev/null
-        open "$2"
+        mv "$2" "$2.old" && mv "$3" "$5" && rm -rf "$2.old"
+        xattr -dr com.apple.quarantine "$5" 2>/dev/null
+        open "$5"
         rm -rf "$4"
         """
         let p = Process()
         p.executableURL = URL(fileURLWithPath: "/bin/sh")
-        p.arguments = ["-c", script, "sh", String(getpid()), Bundle.main.bundlePath, newApp.path, tmp.path]
+        let dest = (Bundle.main.bundlePath as NSString).deletingLastPathComponent + "/" + appName
+        p.arguments = ["-c", script, "sh", String(getpid()), Bundle.main.bundlePath, newApp.path, tmp.path, dest]
         try p.run()
         NSApp.terminate(nil)
+    }
+
+    /// Старая установка «YMSync.app» переименовывает себя в «Mirror Music.app» и перезапускается.
+    /// Возвращает true, если идёт перезапуск.
+    static func migrateBundleName() -> Bool {
+        let fm = FileManager.default
+        if SMAppService.mainApp.status == .enabled {
+            UserDefaults.standard.set(true, forKey: "loginItemWanted")
+        }
+        let path = Bundle.main.bundlePath
+        let dest = (path as NSString).deletingLastPathComponent + "/" + appName
+        if (path as NSString).lastPathComponent == appName {
+            if UserDefaults.standard.bool(forKey: "loginItemWanted"), SMAppService.mainApp.status != .enabled {
+                try? SMAppService.mainApp.register()
+            }
+            return false
+        }
+        guard canSelfUpdate, (path as NSString).lastPathComponent == "YMSync.app", !fm.fileExists(atPath: dest) else { return false }
+        do {
+            try? SMAppService.mainApp.unregister()
+            try fm.moveItem(atPath: path, toPath: dest)
+            Log.write("renamed bundle to \(dest)")
+        } catch {
+            Log.write("rename failed: \(error)")
+            return false
+        }
+        let p = Process()
+        p.executableURL = URL(fileURLWithPath: "/bin/sh")
+        p.arguments = ["-c", "while kill -0 \"$1\" 2>/dev/null; do sleep 0.2; done; open \"$2\"", "sh", String(getpid()), dest]
+        try? p.run()
+        return true
     }
 }

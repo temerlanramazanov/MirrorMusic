@@ -1,4 +1,4 @@
-// Ключ для подписи обновлений YMSync (ECDSA P-256).
+// Ключ для подписи обновлений Mirror Music (ECDSA P-256).
 //   keytool genkey <key>                  — создать приватный ключ
 //   keytool pub <key>                     — публичный ключ в base64
 //   keytool sign <key> <zip> <version>    — подпись (raw) в stdout

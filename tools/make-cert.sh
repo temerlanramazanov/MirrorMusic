@@ -1,6 +1,6 @@
 #!/bin/bash
 # Создаёт в связке ключей постоянный сертификат «YMSync Signing» для подписи сборок.
-# С ним macOS считает все версии YMSync одним приложением и не сбрасывает разрешения.
+# С ним macOS считает все версии Mirror Music одним приложением и не сбрасывает разрешения.
 set -euo pipefail
 if security find-identity -p codesigning | grep -q "YMSync Signing"; then
   echo "Сертификат уже есть"; exit 0

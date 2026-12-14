@@ -74,7 +74,7 @@ var api = {
   },
   must: function(){
     var p = this.player();
-    if (!p) throw new Error('YMSync: плеер не найден');
+    if (!p) throw new Error('Mirror Music: плеер не найден');
     return p;
   },
   state: function(){

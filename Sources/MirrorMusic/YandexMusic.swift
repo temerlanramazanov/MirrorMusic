@@ -16,6 +16,10 @@ struct PlayerState: Codable, Equatable {
     var systemMuted: Bool?
     /// Скорость воспроизведения (1 = обычная).
     var speed: Double?
+    /// Какой пресет Mirror Music сейчас реально включён в плеере.
+    var eq: String?
+    /// Какой пресет выбран в Mirror Music (источник передаёт его зеркалу).
+    var eqWanted: String?
 }
 
 enum YMError: LocalizedError {
@@ -196,6 +200,13 @@ final class YandexMusic {
     func pause() async throws { _ = try await cdp.eval(call("window.__ymSync.pause()")) }
     func setSpeed(_ v: Double) async throws { _ = try await cdp.eval(call("window.__ymSync.setSpeed(\(v))")) }
     func setVolume(_ v: Double) async throws { _ = try await cdp.eval(call("window.__ymSync.setVolume(\(v))")) }
+
+    /// Включает пресет (или nil — вернуть эквалайзер Яндекс Музыки как был). false — звуковой тракт ещё не готов.
+    func setEQ(_ preset: EQPreset?) async throws -> Bool {
+        let idJS = String(data: try JSONEncoder().encode(preset?.id ?? ""), encoding: .utf8)!
+        let gains = preset.map { "[" + $0.gains.map { String($0) }.joined(separator: ",") + "]" } ?? "null"
+        return (try await cdp.eval(call("window.__ymSync.setEQ(\(idJS), \(gains))"))) as? Bool ?? false
+    }
 
     /// Запускает (или перезапускает) Яндекс Музыку с открытым локальным портом DevTools.
     func launchWithSync() async throws {

@@ -5,7 +5,7 @@
 enum InjectJS {
     static let source = #"""
 (function(){
-if (window.__ymSync && window.__ymSync.v >= 3) return;
+if (window.__ymSync && window.__ymSync.v >= 4) return;
 var isPlayer = function(o){
   try {
     return !!(o && typeof o === 'object' && typeof o.playContext === 'function' && o.playbackController &&
@@ -56,7 +56,7 @@ var find = function(){
 };
 var PAUSED = { paused: 1, stopped: 1, ended: 1, idle: 1 };
 var api = {
-  v: 3,
+  v: 4,
   p: null,
   player: function(){
     if (!isPlayer(this.p)) {
@@ -98,7 +98,8 @@ var api = {
       playing: !!st && !PAUSED[st],
       status: st || null,
       volume: s.playerState.exponentVolume ? +s.playerState.exponentVolume.value : null,
-      speed: s.playerState.speed ? +s.playerState.speed.value : null
+      speed: s.playerState.speed ? +s.playerState.speed.value : null,
+      eq: this.eqActive()
     });
   },
   playTrack: function(id, play){
@@ -120,7 +121,70 @@ var api = {
   resume: function(){ this.must().resume(); return true; },
   pause: function(){ this.must().pause(); return true; },
   setSpeed: function(v){ return Promise.resolve(this.must().setSpeed(Math.min(1.05, Math.max(0.95, v)))).then(function(){ return true; }); },
-  setVolume: function(v){ this.must().setExponentVolume(Math.min(1, Math.max(0, v))); return true; }
+  setVolume: function(v){ this.must().setExponentVolume(Math.min(1, Math.max(0, v))); return true; },
+
+  // Эквалайзер. У плеера свой эквалайзер на Web Audio (10 полос), его и используем:
+  // web-аудио-плагин (wa) и хранилище собственных настроек эквалайзера Яндекса (eqStore).
+  EQ_FREQS: [60, 170, 310, 600, 1000, 3000, 6000, 12000, 14000, 16000],
+  eqFind: function(){
+    if (this.wa && this.wa.equalizer) return;
+    var self = this, seen = new WeakSet();
+    var look = function(v, d){
+      if (!v || typeof v !== 'object' || d > 3 || seen.has(v)) return;
+      seen.add(v);
+      if (typeof Node !== 'undefined' && v instanceof Node) return;
+      try {
+        if (!self.wa && typeof v.initializeEqualizer === 'function' && v.equalizer) self.wa = v;
+        if (!self.eqStore && typeof v.loadPresets === 'function' && 'currentPreset' in v) self.eqStore = v;
+      } catch (e) {}
+      if (self.wa && self.eqStore) return;
+      var ks; try { ks = Object.keys(v); } catch (e) { return; }
+      if (ks.length > 300) return;
+      for (var i = 0; i < ks.length; i++) { var c; try { c = v[ks[i]]; } catch (e) { continue; } look(c, d + 1); }
+    };
+    var stack = roots(), n = 0;
+    while (stack.length && n++ < 500000 && !(self.wa && self.eqStore)) {
+      var f = stack.pop();
+      look(f.memoizedProps, 0);
+      var h = f.memoizedState, g = 0;
+      while (h && typeof h === 'object' && g++ < 100) { look(h.memoizedState, 0); h = h.next; }
+      if (f.sibling) stack.push(f.sibling);
+      if (f.child) stack.push(f.child);
+    }
+  },
+  eqActive: function(){
+    try {
+      var e = this.wa && this.wa.equalizer && this.wa.equalizer.value;
+      return e && this.eqPreset && e.preset === this.eqPreset && e.state === 'ENABLED' ? this.eqId : null;
+    } catch (x) { return null; }
+  },
+  // gains — 10 значений в дБ или null (вернуть собственную настройку Яндекс Музыки).
+  setEQ: function(id, gains){
+    this.eqFind();
+    var e = this.wa && this.wa.equalizer && this.wa.equalizer.value;
+    if (!e) return false; // плеер ещё не создал звуковой тракт (до первого запуска трека)
+    if (gains) {
+      var mx = 0;
+      for (var i = 0; i < gains.length; i++) mx = Math.max(mx, gains[i]);
+      var f = this.EQ_FREQS;
+      // Предусилитель опускаем на величину самого большого подъёма, чтобы не было перегруза.
+      this.eqPreset = { id: 'MIRROR_' + id, preamp: Math.pow(10, -mx / 20),
+        frequencies: f.map(function(k, i){ return { key: k, value: gains[i] || 0 }; }) };
+      this.eqId = id;
+      e.applyPreset(this.eqPreset);
+      e.enable();
+    } else {
+      this.eqPreset = null; this.eqId = null;
+      var s = this.eqStore;
+      if (s && s.isEnabled && s.currentPreset) {
+        e.applyPreset(JSON.parse(JSON.stringify(s.currentPreset)));
+        e.enable();
+      } else {
+        e.disable();
+      }
+    }
+    return true;
+  }
 };
 window.__ymSync = api;
 })();

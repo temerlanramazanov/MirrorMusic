@@ -26,6 +26,10 @@ final class SyncEngine: ObservableObject {
     @Published var syncAppVolume = SyncEngine.load("syncAppVolume", true) { didSet { save("syncAppVolume", syncAppVolume) } }
     @Published var syncSystemVolume = SyncEngine.load("syncSystemVolume", true) { didSet { save("syncSystemVolume", syncSystemVolume) } }
     @Published var autoLaunch = SyncEngine.load("autoLaunch", true) { didSet { save("autoLaunch", autoLaunch) } }
+    /// Выбранный пресет эквалайзера ("" — без обработки).
+    @Published var eqPreset = SyncEngine.load("eqPreset", "") { didSet { save("eqPreset", eqPreset) } }
+    /// Пресет источника, когда этот Mac — зеркало (тогда звучание берётся с источника).
+    @Published var eqFromSource: String?
 
     private static func load<T>(_ key: String, _ def: T) -> T {
         UserDefaults.standard.object(forKey: key) as? T ?? def
@@ -83,6 +87,7 @@ final class SyncEngine: ObservableObject {
     private var checkCorrection = false
     private var diagRaw: [Double] = []
     private var slowReads = 0
+    private var lastEQAttempt: TimeInterval = 0
     /// Звук заглушён через плеер, потому что у устройства нет системного «без звука».
     private var mutedViaApp = false
     private var volumeBeforeMute: Double?
@@ -231,6 +236,7 @@ final class SyncEngine: ObservableObject {
             (local, stamp, readTime) = try await ym.state()
             local.systemVolume = SystemVolume.get()
             local.systemMuted = SystemVolume.muted()
+            local.eqWanted = eqPreset
         } catch {
             ym.cdp.disconnect()
             self.local = nil
@@ -251,6 +257,8 @@ final class SyncEngine: ObservableObject {
             await resetRate()
         }
 
+        await applyEQ(local: local)
+
         switch role {
         case .off:
             driftMs = nil
@@ -260,6 +268,28 @@ final class SyncEngine: ObservableObject {
         case .follower:
             await followVolume(local: local)
             await follow(local: local, stamp: stamp)
+        }
+    }
+
+    /// Включает в плеере нужный пресет: свой, а на зеркале — тот, что выбран на источнике.
+    private func applyEQ(local: PlayerState) async {
+        var wanted = eqPreset
+        if role == .follower, let L = leader, Clock.now - leaderReceivedAt < 3, let w = L.eqWanted {
+            wanted = w
+            if eqFromSource != w { eqFromSource = w }
+        } else if eqFromSource != nil {
+            eqFromSource = nil
+        }
+        let preset = EQPreset.byId(wanted)
+        guard local.eq != preset?.id else { return }
+        // Плеер может быть ещё не готов (звуковой тракт создаётся при первом запуске трека) — пробуем не чаще раза в 2 с.
+        let now = Clock.now
+        guard now - lastEQAttempt > 2 else { return }
+        lastEQAttempt = now
+        do {
+            if try await ym.setEQ(preset) { Log.write("eq: \(preset?.id ?? "off")") }
+        } catch {
+            Log.write("eq error: \(error)")
         }
     }
 
@@ -437,9 +467,9 @@ final class SyncEngine: ObservableObject {
         guard now - lastDiag >= 1 else { return }
         lastDiag = now
         let ms = diagRaw.isEmpty ? [0.0] : diagRaw.map { $0 * 1000 }
-        let line = String(format: "raw %.0f…%.0f smooth %@ rate %.3f shift %.0f rtt %.1f off %.1f seeks %d slow %d muted %@",
+        let line = String(format: "raw %.0f…%.0f smooth %@ rate %.3f shift %.0f rtt %.1f off %.1f seeks %d slow %d muted %@ eq %@",
                           ms.min()!, ms.max()!, driftMs.map { String(format: "%.0f", $0) } ?? "-",
-                          rate, rateShift * 1000, peer.bestRTT * 1000, peer.clockOffset * 1000, seeks, slowReads, SystemVolume.muted().map { $0 ? "yes" : "no" } ?? "n/a")
+                          rate, rateShift * 1000, peer.bestRTT * 1000, peer.clockOffset * 1000, seeks, slowReads, SystemVolume.muted().map { $0 ? "yes" : "no" } ?? "n/a", local?.eq ?? "off")
         diagRaw.removeAll()
         link.send(Message(kind: .diag, diag: line), to: peer)
     }

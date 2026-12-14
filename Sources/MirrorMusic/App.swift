@@ -90,6 +90,28 @@ struct MenuView: View {
             Text("Громкость как у источника:").font(.caption)
             Toggle("Ползунок в Яндекс Музыке", isOn: $engine.syncAppVolume)
             Toggle("Системная громкость Mac", isOn: $engine.syncSystemVolume)
+            VStack(alignment: .leading, spacing: 4) {
+                if let id = engine.eqFromSource {
+                    LabeledContent("Звучание") {
+                        Text(EQPreset.byId(id)?.name ?? "Без обработки").foregroundStyle(.secondary)
+                    }
+                    Text("Как на источнике: выбирается там.")
+                        .font(.caption2).foregroundStyle(.secondary)
+                } else {
+                    Picker("Звучание", selection: $engine.eqPreset) {
+                        Text("Без обработки").tag("")
+                        Divider()
+                        ForEach(EQPreset.all) { Text($0.name).tag($0.id) }
+                    }
+                    .pickerStyle(.menu)
+                    if let p = EQPreset.byId(engine.eqPreset) {
+                        Text("В духе \(p.name). \(p.note).")
+                            .font(.caption2).foregroundStyle(.secondary)
+                            .fixedSize(horizontal: false, vertical: true)
+                    }
+                }
+            }
+
             Toggle("Запускать Яндекс Музыку автоматически", isOn: $engine.autoLaunch)
 
             VStack(alignment: .leading, spacing: 2) {

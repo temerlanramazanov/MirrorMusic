@@ -58,7 +58,7 @@ struct MenuView: View {
                     ForEach(engine.peerNames, id: \.self) { Label($0, systemImage: "laptopcomputer") }
                 }
                 if engine.role == .follower, let leader = engine.leaderName {
-                    Text("Ведущий: \(leader)").font(.caption).foregroundStyle(.secondary)
+                    Text("Источник: \(leader)").font(.caption).foregroundStyle(.secondary)
                 }
                 // Строка есть всегда, чтобы окно не прыгало по высоте.
                 Text(driftText).font(.caption.monospacedDigit()).lineLimit(1)
@@ -86,8 +86,8 @@ struct MenuView: View {
             Divider()
 
             Toggle("Управлять с любого Mac", isOn: $engine.twoWay)
-                .help("Если на ведомом переключить трек или нажать паузу, он сам станет ведущим")
-            Text("Громкость как у ведущего:").font(.caption)
+                .help("Если на зеркале переключить трек или нажать паузу, оно само станет источником")
+            Text("Громкость как у источника:").font(.caption)
             Toggle("Ползунок в Яндекс Музыке", isOn: $engine.syncAppVolume)
             Toggle("Системная громкость Mac", isOn: $engine.syncSystemVolume)
             Toggle("Запускать Яндекс Музыку автоматически", isOn: $engine.autoLaunch)

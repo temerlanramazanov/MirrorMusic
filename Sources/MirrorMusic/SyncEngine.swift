@@ -8,8 +8,8 @@ enum Role: String, CaseIterable, Identifiable {
     var title: String {
         switch self {
         case .off: return "Выкл"
-        case .leader: return "Ведущий"
-        case .follower: return "Ведомый"
+        case .leader: return "Источник"
+        case .follower: return "Зеркало"
         }
     }
 }

@@ -20,7 +20,8 @@ final class SyncEngine: ObservableObject {
     @Published var role: Role { didSet { roleChanged(from: oldValue) } }
     @Published var twoWay = SyncEngine.load("twoWay", true) { didSet { save("twoWay", twoWay) } }
     @Published var offsetMs = SyncEngine.load("offsetMs", 0.0) { didSet { save("offsetMs", offsetMs) } }
-    @Published var thresholdMs = SyncEngine.load("thresholdMs", 100.0) { didSet { save("thresholdMs", thresholdMs) } }
+    /// Допуск: пока расхождение меньше, скорость не трогаем.
+    @Published var toleranceMs = SyncEngine.load("toleranceMs", 20.0) { didSet { save("toleranceMs", toleranceMs) } }
     @Published var manualHost = SyncEngine.load("manualHost", "") { didSet { save("manualHost", manualHost) } }
     @Published var syncAppVolume = SyncEngine.load("syncAppVolume", true) { didSet { save("syncAppVolume", syncAppVolume) } }
     @Published var syncSystemVolume = SyncEngine.load("syncSystemVolume", true) { didSet { save("syncSystemVolume", syncSystemVolume) } }
@@ -38,6 +39,8 @@ final class SyncEngine: ObservableObject {
     @Published private(set) var peerNames: [String] = []
     @Published private(set) var leaderName: String?
     @Published private(set) var driftMs: Double?
+    /// Текущая подстройка скорости ведомого (1 = без подстройки).
+    @Published private(set) var rate: Double = 1
     @Published private(set) var lastError: String?
     @Published private(set) var updateStatus: String?
 
@@ -66,6 +69,10 @@ final class SyncEngine: ObservableObject {
     private var lastSeekAt: TimeInterval = 0
     private var checkSeek = false
     private var seekLead: Double = 0.05
+    /// Расхождение больше этого исправляем перемоткой, меньше — плавно скоростью.
+    private let seekThreshold = 0.25
+    /// Максимальное отклонение скорости при подстройке (±2%).
+    private let maxRateDelta = 0.02
 
     init() {
         if Updater.migrateBundleName() {
@@ -117,6 +124,7 @@ final class SyncEngine: ObservableObject {
     private func roleChanged(from old: Role) {
         UserDefaults.standard.set(role.rawValue, forKey: "role")
         resetFollower()
+        Task { await self.resetRate() }
         if role == .leader {
             link.broadcast(Message(kind: .claim, name: link.myName))
             leaderName = link.myName
@@ -196,7 +204,7 @@ final class SyncEngine: ObservableObject {
 
         if debug, now - lastDebug > 2 {
             lastDebug = now
-            fputs("[\(role.rawValue)] ym=\(ymStatus) peers=\(peerNames) leader=\(leaderName ?? "-") track=\(local?.title ?? "-") pos=\(local.map { String(format: "%.1f", $0.position) } ?? "-") drift=\(driftMs.map { String(format: "%.0fms", $0) } ?? "-") err=\(lastError ?? "-")\n", stderr)
+            fputs("[\(role.rawValue)] ym=\(ymStatus) peers=\(peerNames) leader=\(leaderName ?? "-") track=\(local?.title ?? "-") pos=\(local.map { String(format: "%.1f", $0.position) } ?? "-") drift=\(driftMs.map { String(format: "%.0fms", $0) } ?? "-") rate=\(rate) err=\(lastError ?? "-")\n", stderr)
         }
 
         guard await ensureConnected() else { return }
@@ -214,6 +222,13 @@ final class SyncEngine: ObservableObject {
         self.local = local
         ymStatus = "Подключено"
         defer { lastLocal = local }
+
+        // Скорость, оставшаяся от прошлой подстройки (например, после вылета), возвращаем к обычной.
+        if role != .follower || UserDefaults.standard.bool(forKey: "rateTouched") && rate == 1,
+           let sp = local.speed, sp != 1, abs(sp - 1) <= maxRateDelta + 0.001 {
+            rate = sp
+            await resetRate()
+        }
 
         switch role {
         case .off:
@@ -267,6 +282,7 @@ final class SyncEngine: ObservableObject {
         guard let L = leader, let peer = leaderPeer, link.peers.contains(where: { $0 === peer }),
               now - leaderReceivedAt < 3, let trackId = L.trackId else {
             driftMs = nil
+            await resetRate()
             return
         }
 
@@ -289,6 +305,7 @@ final class SyncEngine: ObservableObject {
         do {
             if local.trackId != trackId {
                 driftMs = nil
+                await resetRate()
                 guard now - lastCommandAt > 3 else { return }
                 lastCommandAt = now
                 try await ym.playTrack(id: trackId, play: L.playing)
@@ -296,6 +313,7 @@ final class SyncEngine: ObservableObject {
                 checkSeek = false
             } else if local.playing != L.playing {
                 driftMs = nil
+                await resetRate()
                 if local.status == "ended" { return } // трек доиграл, ждём ведущего
                 guard now - lastCommandAt > 1 else { return }
                 lastCommandAt = now
@@ -308,7 +326,7 @@ final class SyncEngine: ObservableObject {
                 }
             } else if L.playing {
                 guard local.status == "playing", L.status == "playing" else { driftMs = nil; return }
-                let localNow = local.position + (now - stamp)
+                let localNow = local.position + (now - stamp) * rate
                 let drift = localNow - expected
                 driftMs = drift * 1000
                 if checkSeek, now - lastSeekAt > 1 {
@@ -316,13 +334,30 @@ final class SyncEngine: ObservableObject {
                     checkSeek = false
                     if abs(drift) < 1.5 { seekLead = min(1.0, max(-0.3, seekLead - drift * 0.7)) }
                 }
-                if abs(drift) * 1000 > thresholdMs, now - lastSeekAt > 2 {
-                    try await ym.seek(expected + seekLead)
-                    lastSeekAt = Clock.now
-                    checkSeek = true
+                if abs(drift) > seekThreshold {
+                    // Большой разрыв (старт трека, сбой сети) — прыгаем перемоткой.
+                    if now - lastSeekAt > 2 {
+                        await resetRate()
+                        try await ym.seek(expected + seekLead)
+                        lastSeekAt = Clock.now
+                        checkSeek = true
+                    }
+                } else {
+                    // Малый разрыв — чуть ускоряемся или замедляемся, чтобы догнать за ~3 секунды.
+                    let tolerance = toleranceMs / 1000
+                    var target = rate
+                    if abs(drift) > tolerance {
+                        target = 1 - min(maxRateDelta, max(-maxRateDelta, drift / 3))
+                    } else if abs(drift) < tolerance / 2 {
+                        target = 1
+                    }
+                    if abs(target - rate) >= 0.002 || (target == 1 && rate != 1) {
+                        try await setRate(target)
+                    }
                 }
             } else {
                 driftMs = nil
+                await resetRate()
                 if abs(local.position - L.position) > 1, now - lastSeekAt > 2 {
                     try await ym.seek(L.position)
                     lastSeekAt = now
@@ -332,6 +367,18 @@ final class SyncEngine: ObservableObject {
         } catch {
             lastError = error.localizedDescription
         }
+    }
+
+    private func setRate(_ r: Double) async throws {
+        let r = (r * 1000).rounded() / 1000
+        try await ym.setSpeed(r)
+        rate = r
+        UserDefaults.standard.set(r != 1, forKey: "rateTouched")
+    }
+
+    private func resetRate() async {
+        guard rate != 1 else { return }
+        try? await setRate(1)
     }
 
     /// Громкость повторяем за ведущим (ползунок Яндекс Музыки и системную).

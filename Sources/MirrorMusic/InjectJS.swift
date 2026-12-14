@@ -5,7 +5,7 @@
 enum InjectJS {
     static let source = #"""
 (function(){
-if (window.__ymSync && window.__ymSync.v >= 2) return;
+if (window.__ymSync && window.__ymSync.v >= 3) return;
 var isPlayer = function(o){
   try {
     return !!(o && typeof o === 'object' && typeof o.playContext === 'function' && o.playbackController &&
@@ -56,7 +56,7 @@ var find = function(){
 };
 var PAUSED = { paused: 1, stopped: 1, ended: 1, idle: 1 };
 var api = {
-  v: 2,
+  v: 3,
   p: null,
   player: function(){
     if (!isPlayer(this.p)) {
@@ -97,7 +97,8 @@ var api = {
       duration: +pr.duration || (meta && meta.durationMs ? meta.durationMs / 1000 : 0),
       playing: !!st && !PAUSED[st],
       status: st || null,
-      volume: s.playerState.exponentVolume ? +s.playerState.exponentVolume.value : null
+      volume: s.playerState.exponentVolume ? +s.playerState.exponentVolume.value : null,
+      speed: s.playerState.speed ? +s.playerState.speed.value : null
     });
   },
   playTrack: function(id, play){
@@ -118,6 +119,7 @@ var api = {
   seek: function(sec){ this.must().setProgress(Math.max(0, sec)); return true; },
   resume: function(){ this.must().resume(); return true; },
   pause: function(){ this.must().pause(); return true; },
+  setSpeed: function(v){ return Promise.resolve(this.must().setSpeed(Math.min(1.05, Math.max(0.95, v)))).then(function(){ return true; }); },
   setVolume: function(v){ this.must().setExponentVolume(Math.min(1, Math.max(0, v))); return true; }
 };
 window.__ymSync = api;

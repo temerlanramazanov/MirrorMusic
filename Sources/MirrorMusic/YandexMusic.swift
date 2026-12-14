@@ -13,6 +13,8 @@ struct PlayerState: Codable, Equatable {
     var volume: Double?
     /// Системная громкость мака, 0…1 (заполняет Mirror Music, не плеер).
     var systemVolume: Double?
+    /// Скорость воспроизведения (1 = обычная).
+    var speed: Double?
 }
 
 enum YMError: LocalizedError {
@@ -191,6 +193,7 @@ final class YandexMusic {
 
     func resume() async throws { _ = try await cdp.eval(call("window.__ymSync.resume()")) }
     func pause() async throws { _ = try await cdp.eval(call("window.__ymSync.pause()")) }
+    func setSpeed(_ v: Double) async throws { _ = try await cdp.eval(call("window.__ymSync.setSpeed(\(v))")) }
     func setVolume(_ v: Double) async throws { _ = try await cdp.eval(call("window.__ymSync.setVolume(\(v))")) }
 
     /// Запускает (или перезапускает) Яндекс Музыку с открытым локальным портом DevTools.

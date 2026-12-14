@@ -41,10 +41,15 @@ struct MenuView: View {
             Divider()
 
             // Роль
-            Picker("Этот Mac", selection: $engine.role) {
-                ForEach(Role.allCases) { Text($0.title).tag($0) }
+            VStack(alignment: .leading, spacing: 4) {
+                Text("Этот Mac").font(.caption).foregroundStyle(.secondary)
+                Picker("Этот Mac", selection: $engine.role) {
+                    ForEach(Role.allCases) { Text($0.title).tag($0) }
+                }
+                .pickerStyle(.segmented)
+                .labelsHidden()
+                .frame(maxWidth: .infinity)
             }
-            .pickerStyle(.segmented)
 
             VStack(alignment: .leading, spacing: 4) {
                 if engine.peerNames.isEmpty {
@@ -55,12 +60,12 @@ struct MenuView: View {
                 if engine.role == .follower, let leader = engine.leaderName {
                     Text("Ведущий: \(leader)").font(.caption).foregroundStyle(.secondary)
                 }
-                if let d = engine.driftMs {
-                    Text("Расхождение: \(Int(d.rounded())) мс").font(.caption.monospacedDigit())
-                        .foregroundStyle(abs(d) <= engine.thresholdMs ? Color.green : Color.orange)
-                }
+                // Строка есть всегда, чтобы окно не прыгало по высоте.
+                Text(driftText).font(.caption.monospacedDigit()).lineLimit(1)
+                    .foregroundStyle(driftColor)
                 if let e = engine.lastError {
-                    Text(e).font(.caption).foregroundStyle(.red).lineLimit(3)
+                    Text(e).font(.caption).foregroundStyle(.red).lineLimit(2)
+                        .fixedSize(horizontal: false, vertical: true)
                 }
             }
 
@@ -75,6 +80,7 @@ struct MenuView: View {
                 }
                 Text("Если Mac не находится сам: впиши IP второго Mac на одном из них.")
                     .font(.caption2).foregroundStyle(.secondary)
+                    .fixedSize(horizontal: false, vertical: true)
             }
 
             Divider()
@@ -87,14 +93,18 @@ struct MenuView: View {
             Toggle("Запускать Яндекс Музыку автоматически", isOn: $engine.autoLaunch)
 
             VStack(alignment: .leading, spacing: 2) {
-                Text("Сдвиг этого Mac: \(Int(engine.offsetMs)) мс").font(.caption)
+                Text("Сдвиг этого Mac: \(Int(engine.offsetMs)) мс").font(.caption.monospacedDigit()).lineLimit(1)
                 Slider(value: $engine.offsetMs, in: -500...500, step: 10)
                 Text("Плюс — этот Mac играет раньше (нужно для Bluetooth-наушников и колонок).")
                     .font(.caption2).foregroundStyle(.secondary)
+                    .fixedSize(horizontal: false, vertical: true)
             }
             VStack(alignment: .leading, spacing: 2) {
-                Text("Допуск расхождения: \(Int(engine.thresholdMs)) мс").font(.caption)
-                Slider(value: $engine.thresholdMs, in: 30...500, step: 10)
+                Text("Точность: \(Int(engine.toleranceMs)) мс").font(.caption.monospacedDigit()).lineLimit(1)
+                Slider(value: $engine.toleranceMs, in: 5...100, step: 5)
+                Text("Меньше — точнее. Подстройка идёт плавно, ускорением или замедлением до 2%, без перемоток.")
+                    .font(.caption2).foregroundStyle(.secondary)
+                    .fixedSize(horizontal: false, vertical: true)
             }
 
             Divider()
@@ -120,6 +130,20 @@ struct MenuView: View {
         }
         .padding(14)
         .frame(width: 320)
+    }
+
+    private var driftText: String {
+        guard engine.role == .follower, let d = engine.driftMs else { return "Расхождение: —" }
+        var t = "Расхождение: \(Int(d.rounded())) мс"
+        if engine.rate != 1 {
+            t += String(format: " · скорость %+.1f%%", (engine.rate - 1) * 100)
+        }
+        return t
+    }
+
+    private var driftColor: Color {
+        guard let d = engine.driftMs, engine.role == .follower else { return .secondary }
+        return abs(d) <= engine.toleranceMs ? .green : .orange
     }
 
     private func fmt(_ t: Double) -> String {

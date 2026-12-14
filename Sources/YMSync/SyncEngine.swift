@@ -1,0 +1,344 @@
+import Foundation
+import SwiftUI
+
+enum Role: String, CaseIterable, Identifiable {
+    case off, leader, follower
+    var id: String { rawValue }
+    var title: String {
+        switch self {
+        case .off: return "Выкл"
+        case .leader: return "Ведущий"
+        case .follower: return "Ведомый"
+        }
+    }
+}
+
+@MainActor
+final class SyncEngine: ObservableObject {
+    // Настройки
+    @Published var role: Role { didSet { roleChanged(from: oldValue) } }
+    @Published var twoWay = SyncEngine.load("twoWay", true) { didSet { save("twoWay", twoWay) } }
+    @Published var offsetMs = SyncEngine.load("offsetMs", 0.0) { didSet { save("offsetMs", offsetMs) } }
+    @Published var thresholdMs = SyncEngine.load("thresholdMs", 100.0) { didSet { save("thresholdMs", thresholdMs) } }
+    @Published var manualHost = SyncEngine.load("manualHost", "") { didSet { save("manualHost", manualHost) } }
+    @Published var autoLaunch = SyncEngine.load("autoLaunch", true) { didSet { save("autoLaunch", autoLaunch) } }
+
+    private static func load<T>(_ key: String, _ def: T) -> T {
+        UserDefaults.standard.object(forKey: key) as? T ?? def
+    }
+    private func save(_ key: String, _ value: Any) { UserDefaults.standard.set(value, forKey: key) }
+
+    // Состояние для интерфейса
+    @Published private(set) var ymStatus = "Подключение…"
+    @Published private(set) var needsRelaunch = false
+    @Published private(set) var local: PlayerState?
+    @Published private(set) var peerNames: [String] = []
+    @Published private(set) var leaderName: String?
+    @Published private(set) var driftMs: Double?
+    @Published private(set) var lastError: String?
+    @Published private(set) var updateStatus: String?
+
+    let ym = YandexMusic()
+    let link = PeerLink()
+
+    private var busy = false
+    private var lastConnectAttempt: TimeInterval = 0
+    private var lastPing: TimeInterval = 0
+    private var lastManualDial: TimeInterval = 0
+    private var launchedOnce = false
+    private let debug = ProcessInfo.processInfo.environment["YMSYNC_DEBUG"] != nil
+    private var lastDebug: TimeInterval = 0
+
+    // Данные ведущего
+    private var leader: PlayerState?
+    private var leaderStamp: TimeInterval = 0      // по часам ведущего
+    private var leaderReceivedAt: TimeInterval = 0 // по нашим часам
+    private weak var leaderPeer: Peer?
+
+    // Синхронизация ведомого
+    private var syncedTrack: String?
+    private var syncedPlaying: Bool?
+    private var lastLocal: PlayerState?
+    private var lastCommandAt: TimeInterval = 0
+    private var lastSeekAt: TimeInterval = 0
+    private var checkSeek = false
+    private var seekLead: Double = 0.05
+
+    init() {
+        role = Role(rawValue: UserDefaults.standard.string(forKey: "role") ?? "") ?? .follower
+        link.onMessage = { [weak self] m, p in self?.handle(m, from: p) }
+        link.onPeersChanged = { [weak self] in self?.peersChanged() }
+        link.start()
+        Timer.scheduledTimer(withTimeInterval: 0.2, repeats: true) { [weak self] _ in
+            Task { @MainActor in await self?.tick() }
+        }
+    }
+
+    var menuIcon: String {
+        switch role {
+        case .off: return "music.note"
+        case .leader: return "dot.radiowaves.left.and.right"
+        case .follower: return "antenna.radiowaves.left.and.right"
+        }
+    }
+
+    // MARK: - Действия из интерфейса
+
+    func connectNow() {
+        lastManualDial = Clock.now
+        link.connectManually(host: manualHost)
+    }
+
+    var myAddresses: [String] {
+        var out: [String] = []
+        var ifaddr: UnsafeMutablePointer<ifaddrs>?
+        guard getifaddrs(&ifaddr) == 0, let first = ifaddr else { return out }
+        defer { freeifaddrs(ifaddr) }
+        for p in sequence(first: first, next: { $0.pointee.ifa_next }) {
+            let a = p.pointee
+            guard let sa = a.ifa_addr, sa.pointee.sa_family == UInt8(AF_INET) else { continue }
+            let name = String(cString: a.ifa_name)
+            guard name.hasPrefix("en") else { continue }
+            var host = [CChar](repeating: 0, count: Int(NI_MAXHOST))
+            if getnameinfo(sa, socklen_t(sa.pointee.sa_len), &host, socklen_t(host.count), nil, 0, NI_NUMERICHOST) == 0 {
+                out.append(String(cString: host))
+            }
+        }
+        return out
+    }
+
+    func relaunchYandexMusic() {
+        Task {
+            ymStatus = "Перезапуск Яндекс Музыки…"
+            do { try await ym.launchWithSync() } catch { lastError = error.localizedDescription }
+            lastConnectAttempt = 0
+        }
+    }
+
+    private func roleChanged(from old: Role) {
+        UserDefaults.standard.set(role.rawValue, forKey: "role")
+        resetFollower()
+        if role == .leader {
+            link.broadcast(Message(kind: .claim, name: link.myName))
+            leaderName = link.myName
+        } else if role == .off {
+            leaderName = nil
+        }
+    }
+
+    private func resetFollower() {
+        leader = nil
+        leaderPeer = nil
+        syncedTrack = nil
+        syncedPlaying = nil
+        driftMs = nil
+        checkSeek = false
+    }
+
+    // MARK: - Сеть
+
+    private func peersChanged() {
+        peerNames = link.peers.filter { $0.ready && $0.remoteId != nil }.map(\.name)
+        if role == .leader { link.broadcast(Message(kind: .claim, name: link.myName)) }
+    }
+
+    private func handle(_ m: Message, from peer: Peer) {
+        switch m.kind {
+        case .claim:
+            if role != .off {
+                if role != .follower { role = .follower }
+                leaderPeer = peer
+                leaderName = m.name ?? peer.name
+                syncedTrack = nil
+                syncedPlaying = nil
+            }
+        case .hello:
+            // У пира старая версия — отправляем ему свою.
+            if peer.version < Updater.version, let pkg = Updater.package() {
+                updateStatus = "Отправляю обновление на «\(peer.name)»…"
+                link.send(Message(kind: .update, version: Updater.version, blob: pkg.zip, sig: pkg.sig), to: peer)
+            }
+        case .update:
+            guard let v = m.version, let zip = m.blob, let sig = m.sig, v > Updater.version else { return }
+            updateStatus = "Устанавливаю обновление…"
+            do { try Updater.install(zip: zip, sig: sig, newVersion: v) } catch {
+                updateStatus = error.localizedDescription
+            }
+        case .state:
+            guard role == .follower, let s = m.state, let stamp = m.stamp else { return }
+            leader = s
+            leaderStamp = stamp
+            leaderReceivedAt = Clock.now
+            leaderPeer = peer
+            leaderName = peer.name
+        default:
+            break
+        }
+    }
+
+    // MARK: - Основной цикл (5 раз в секунду)
+
+    private func tick() async {
+        guard !busy else { return }
+        busy = true
+        defer { busy = false }
+
+        let now = Clock.now
+        if now - lastPing > 1 {
+            lastPing = now
+            link.pingAll()
+        }
+        if now - lastManualDial > 5, !manualHost.isEmpty, !link.connectedReady {
+            lastManualDial = now
+            link.connectManually(host: manualHost)
+        }
+
+        if debug, now - lastDebug > 2 {
+            lastDebug = now
+            fputs("[\(role.rawValue)] ym=\(ymStatus) peers=\(peerNames) leader=\(leaderName ?? "-") track=\(local?.title ?? "-") pos=\(local.map { String(format: "%.1f", $0.position) } ?? "-") drift=\(driftMs.map { String(format: "%.0fms", $0) } ?? "-") err=\(lastError ?? "-")\n", stderr)
+        }
+
+        guard await ensureConnected() else { return }
+
+        let local: PlayerState, stamp: TimeInterval
+        do {
+            (local, stamp) = try await ym.state()
+        } catch {
+            ym.cdp.disconnect()
+            self.local = nil
+            ymStatus = "Ищу плеер…"
+            return
+        }
+        self.local = local
+        ymStatus = "Подключено"
+        defer { lastLocal = local }
+
+        switch role {
+        case .off:
+            driftMs = nil
+        case .leader:
+            driftMs = nil
+            link.broadcast(Message(kind: .state, state: local, stamp: stamp))
+        case .follower:
+            await follow(local: local, stamp: stamp)
+        }
+    }
+
+    private func ensureConnected() async -> Bool {
+        if ym.isConnected { return true }
+        let now = Clock.now
+        guard now - lastConnectAttempt > 2 else { return false }
+        lastConnectAttempt = now
+        local = nil
+        if !ym.isRunning {
+            needsRelaunch = false
+            if autoLaunch && !launchedOnce {
+                launchedOnce = true
+                ymStatus = "Запускаю Яндекс Музыку…"
+                try? await ym.launchWithSync()
+            } else {
+                ymStatus = "Яндекс Музыка не запущена"
+            }
+            return false
+        }
+        do {
+            try await ym.connect()
+            needsRelaunch = false
+            lastError = nil
+            ymStatus = "Подключено"
+            return true
+        } catch YMError.noPort {
+            needsRelaunch = true
+            ymStatus = "Нужен перезапуск Яндекс Музыки"
+        } catch {
+            needsRelaunch = false
+            ymStatus = "Ищу плеер…"
+        }
+        return false
+    }
+
+    // MARK: - Логика ведомого
+
+    private func follow(local: PlayerState, stamp: TimeInterval) async {
+        let now = Clock.now
+        guard let L = leader, let peer = leaderPeer, link.peers.contains(where: { $0 === peer }),
+              now - leaderReceivedAt < 3, let trackId = L.trackId else {
+            driftMs = nil
+            return
+        }
+
+        // Где сейчас ведущий (с учётом разницы часов и ручной поправки).
+        let leaderNow = now + peer.clockOffset
+        var expected = L.position
+        if L.playing && L.status == "playing" { expected += max(0, leaderNow - leaderStamp) }
+        expected += offsetMs / 1000
+
+        let inSync = local.trackId == L.trackId && local.playing == L.playing
+        if inSync {
+            syncedTrack = local.trackId
+            syncedPlaying = local.playing
+        } else if twoWay, now - lastCommandAt > 3, userChangedLocally(local) {
+            // На этом маке переключили трек или нажали паузу — теперь ведущий он.
+            role = .leader
+            return
+        }
+
+        do {
+            if local.trackId != trackId {
+                driftMs = nil
+                guard now - lastCommandAt > 3 else { return }
+                lastCommandAt = now
+                try await ym.playTrack(id: trackId, play: L.playing)
+                lastSeekAt = 0
+                checkSeek = false
+            } else if local.playing != L.playing {
+                driftMs = nil
+                if local.status == "ended" { return } // трек доиграл, ждём ведущего
+                guard now - lastCommandAt > 1 else { return }
+                lastCommandAt = now
+                if L.playing {
+                    try await ym.seek(expected + seekLead)
+                    try await ym.resume()
+                    lastSeekAt = now
+                } else {
+                    try await ym.pause()
+                }
+            } else if L.playing {
+                guard local.status == "playing", L.status == "playing" else { driftMs = nil; return }
+                let localNow = local.position + (now - stamp)
+                let drift = localNow - expected
+                driftMs = drift * 1000
+                if checkSeek, now - lastSeekAt > 1 {
+                    // Учимся, насколько перемотка «опаздывает», чтобы следующая попадала точнее.
+                    checkSeek = false
+                    if abs(drift) < 1.5 { seekLead = min(1.0, max(-0.3, seekLead - drift * 0.7)) }
+                }
+                if abs(drift) * 1000 > thresholdMs, now - lastSeekAt > 2 {
+                    try await ym.seek(expected + seekLead)
+                    lastSeekAt = Clock.now
+                    checkSeek = true
+                }
+            } else {
+                driftMs = nil
+                if abs(local.position - L.position) > 1, now - lastSeekAt > 2 {
+                    try await ym.seek(L.position)
+                    lastSeekAt = now
+                }
+            }
+            lastError = nil
+        } catch {
+            lastError = error.localizedDescription
+        }
+    }
+
+    /// Изменение пришло от пользователя на этом маке, а не от ведущего и не от автоперехода.
+    private func userChangedLocally(_ local: PlayerState) -> Bool {
+        guard let L = leader, syncedTrack != nil, local.trackId != nil else { return false }
+        let leaderChanged = L.trackId != syncedTrack || L.playing != syncedPlaying
+        let localChanged = local.trackId != syncedTrack || local.playing != syncedPlaying
+        guard !leaderChanged, localChanged else { return false }
+        if local.status == "ended" { return false }
+        if let prev = lastLocal, prev.duration > 0, prev.duration - prev.position < 3 { return false }
+        return true
+    }
+}

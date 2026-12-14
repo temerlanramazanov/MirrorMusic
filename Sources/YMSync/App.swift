@@ -1,0 +1,126 @@
+import ServiceManagement
+import SwiftUI
+
+@main
+struct YMSyncApp: App {
+    @StateObject private var engine = SyncEngine()
+
+    var body: some Scene {
+        MenuBarExtra {
+            MenuView().environmentObject(engine)
+        } label: {
+            Image(systemName: engine.menuIcon)
+        }
+        .menuBarExtraStyle(.window)
+    }
+}
+
+struct MenuView: View {
+    @EnvironmentObject var engine: SyncEngine
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 12) {
+            Text("YMSync").font(.headline)
+
+            // Яндекс Музыка
+            VStack(alignment: .leading, spacing: 4) {
+                Label(engine.ymStatus, systemImage: engine.local != nil ? "checkmark.circle.fill" : "exclamationmark.circle")
+                    .foregroundStyle(engine.local != nil ? .green : .orange)
+                if engine.needsRelaunch {
+                    Text("Яндекс Музыку нужно один раз перезапустить с портом синхронизации.")
+                        .font(.caption).foregroundStyle(.secondary)
+                    Button("Перезапустить Яндекс Музыку") { engine.relaunchYandexMusic() }
+                }
+                if let s = engine.local, let title = s.title {
+                    Text("\(s.playing ? "▶︎" : "❚❚") \(title)").lineLimit(1)
+                    if let artist = s.artist { Text(artist).font(.caption).foregroundStyle(.secondary).lineLimit(1) }
+                    Text("\(fmt(s.position)) / \(fmt(s.duration))").font(.caption.monospacedDigit()).foregroundStyle(.secondary)
+                }
+            }
+
+            Divider()
+
+            // Роль
+            Picker("Этот Mac", selection: $engine.role) {
+                ForEach(Role.allCases) { Text($0.title).tag($0) }
+            }
+            .pickerStyle(.segmented)
+
+            VStack(alignment: .leading, spacing: 4) {
+                if engine.peerNames.isEmpty {
+                    Label("Второй Mac не найден в сети", systemImage: "wifi.exclamationmark").foregroundStyle(.secondary)
+                } else {
+                    ForEach(engine.peerNames, id: \.self) { Label($0, systemImage: "laptopcomputer") }
+                }
+                if engine.role == .follower, let leader = engine.leaderName {
+                    Text("Ведущий: \(leader)").font(.caption).foregroundStyle(.secondary)
+                }
+                if let d = engine.driftMs {
+                    Text("Расхождение: \(Int(d.rounded())) мс").font(.caption.monospacedDigit())
+                        .foregroundStyle(abs(d) <= engine.thresholdMs ? Color.green : Color.orange)
+                }
+                if let e = engine.lastError {
+                    Text(e).font(.caption).foregroundStyle(.red).lineLimit(3)
+                }
+            }
+
+            VStack(alignment: .leading, spacing: 4) {
+                Text("IP этого Mac: \(engine.myAddresses.joined(separator: ", "))")
+                    .font(.caption).foregroundStyle(.secondary).textSelection(.enabled)
+                HStack {
+                    TextField("IP второго Mac", text: $engine.manualHost)
+                        .textFieldStyle(.roundedBorder)
+                    Button("Подключить") { engine.connectNow() }
+                        .disabled(engine.manualHost.isEmpty)
+                }
+                Text("Если Mac не находится сам: впиши IP второго Mac на одном из них.")
+                    .font(.caption2).foregroundStyle(.secondary)
+            }
+
+            Divider()
+
+            Toggle("Управлять с любого Mac", isOn: $engine.twoWay)
+                .help("Если на ведомом переключить трек или нажать паузу, он сам станет ведущим")
+            Toggle("Запускать Яндекс Музыку автоматически", isOn: $engine.autoLaunch)
+
+            VStack(alignment: .leading, spacing: 2) {
+                Text("Сдвиг этого Mac: \(Int(engine.offsetMs)) мс").font(.caption)
+                Slider(value: $engine.offsetMs, in: -500...500, step: 10)
+                Text("Плюс — этот Mac играет раньше (нужно для Bluetooth-наушников и колонок).")
+                    .font(.caption2).foregroundStyle(.secondary)
+            }
+            VStack(alignment: .leading, spacing: 2) {
+                Text("Допуск расхождения: \(Int(engine.thresholdMs)) мс").font(.caption)
+                Slider(value: $engine.thresholdMs, in: 30...500, step: 10)
+            }
+
+            Divider()
+            Toggle("Запускать YMSync при входе", isOn: Binding(
+                get: { SMAppService.mainApp.status == .enabled },
+                set: { on in
+                    try? on ? SMAppService.mainApp.register() : SMAppService.mainApp.unregister()
+                    engine.objectWillChange.send()
+                }))
+            if let u = engine.updateStatus {
+                Text(u).font(.caption).foregroundStyle(.secondary)
+            }
+            if !Updater.canSelfUpdate {
+                Text("Перенеси YMSync в «Программы», иначе он не сможет обновляться.")
+                    .font(.caption).foregroundStyle(.orange)
+            }
+            HStack {
+                Text("Версия \(Updater.versionLabel)").font(.caption2).foregroundStyle(.secondary)
+                Spacer()
+                Button("Выйти") { NSApp.terminate(nil) }
+            }
+        }
+        .padding(14)
+        .frame(width: 320)
+    }
+
+    private func fmt(_ t: Double) -> String {
+        guard t.isFinite, t >= 0 else { return "0:00" }
+        let s = Int(t)
+        return String(format: "%d:%02d", s / 60, s % 60)
+    }
+}

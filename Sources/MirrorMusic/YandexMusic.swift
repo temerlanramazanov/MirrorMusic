@@ -172,14 +172,14 @@ final class YandexMusic {
     }
 
     /// Состояние плеера и момент (по локальным часам), к которому оно относится.
-    func state() async throws -> (PlayerState, TimeInterval) {
+    func state() async throws -> (PlayerState, TimeInterval, TimeInterval) {
         let t0 = Clock.now
         guard let json = try await cdp.eval(call("window.__ymSync.state()")) as? String else { throw YMError.noPlayer }
         let t1 = Clock.now
         struct Raw: Decodable { var ok: Bool }
         let data = Data(json.utf8)
         guard try JSONDecoder().decode(Raw.self, from: data).ok else { throw YMError.noPlayer }
-        return (try JSONDecoder().decode(PlayerState.self, from: data), (t0 + t1) / 2)
+        return (try JSONDecoder().decode(PlayerState.self, from: data), (t0 + t1) / 2, t1 - t0)
     }
 
     func playTrack(id: String, play: Bool) async throws {
@@ -218,5 +218,8 @@ final class YandexMusic {
 }
 
 enum Clock {
-    static var now: TimeInterval { Date().timeIntervalSince1970 }
+    /// Монотонные часы без подкрутки NTP: системные часы macOS время от времени
+    /// подгоняет на десятки миллисекунд, и расхождение из-за этого «прыгало».
+    /// Сравниваются они между маками только через поправку из пингов.
+    static var now: TimeInterval { Double(clock_gettime_nsec_np(CLOCK_MONOTONIC_RAW)) / 1e9 }
 }

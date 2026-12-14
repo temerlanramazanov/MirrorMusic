@@ -21,7 +21,7 @@ final class SyncEngine: ObservableObject {
     @Published var twoWay = SyncEngine.load("twoWay", true) { didSet { save("twoWay", twoWay) } }
     @Published var offsetMs = SyncEngine.load("offsetMs", 0.0) { didSet { save("offsetMs", offsetMs) } }
     /// Допуск: пока расхождение меньше, скорость не трогаем.
-    @Published var toleranceMs = SyncEngine.load("toleranceMs", 20.0) { didSet { save("toleranceMs", toleranceMs) } }
+    @Published var toleranceMs = SyncEngine.load("toleranceMs", 10.0) { didSet { save("toleranceMs", toleranceMs) } }
     @Published var manualHost = SyncEngine.load("manualHost", "") { didSet { save("manualHost", manualHost) } }
     @Published var syncAppVolume = SyncEngine.load("syncAppVolume", true) { didSet { save("syncAppVolume", syncAppVolume) } }
     @Published var syncSystemVolume = SyncEngine.load("syncSystemVolume", true) { didSet { save("syncSystemVolume", syncSystemVolume) } }
@@ -70,9 +70,21 @@ final class SyncEngine: ObservableObject {
     private var checkSeek = false
     private var seekLead: Double = 0.05
     /// Расхождение больше этого исправляем перемоткой, меньше — плавно скоростью.
-    private let seekThreshold = 0.25
+    private let seekThreshold = 0.08
     /// Максимальное отклонение скорости при подстройке (±2%).
     private let maxRateDelta = 0.02
+    /// Замеры расхождения за последние ~1,5 с (решения принимаются по медиане).
+    private var driftWindow: [(t: TimeInterval, d: Double)] = []
+    private var rateChangedAt: TimeInterval = 0
+    private var correctionEndsAt: TimeInterval = 0
+    /// Сколько позиция «теряет» в момент смены скорости (плеер перестраивает звук).
+    /// Начальная оценка по замерам — около −20 мс; дальше уточняется после каждой поправки.
+    private var rateShift = UserDefaults.standard.object(forKey: "rateShift") as? Double ?? -0.02
+    private var checkCorrection = false
+    private var diagRaw: [Double] = []
+    private var slowReads = 0
+    private var seeks = 0
+    private var lastDiag: TimeInterval = 0
 
     init() {
         if Updater.migrateBundleName() {
@@ -166,6 +178,8 @@ final class SyncEngine: ObservableObject {
                 Log.write("sending update to \(peer.name)")
                 link.send(Message(kind: .update, version: Updater.version, blob: pkg.zip, sig: pkg.sig), to: peer)
             }
+        case .diag:
+            if let d = m.diag { Log.write("diag \(peer.name): \(d)") }
         case .update:
             guard let v = m.version, let zip = m.blob, let sig = m.sig, v > Updater.version else { return }
             updateStatus = "Устанавливаю обновление…"
@@ -209,9 +223,9 @@ final class SyncEngine: ObservableObject {
 
         guard await ensureConnected() else { return }
 
-        var local: PlayerState, stamp: TimeInterval
+        var local: PlayerState, stamp: TimeInterval, readTime: TimeInterval
         do {
-            (local, stamp) = try await ym.state()
+            (local, stamp, readTime) = try await ym.state()
             local.systemVolume = SystemVolume.get()
         } catch {
             ym.cdp.disconnect()
@@ -221,6 +235,9 @@ final class SyncEngine: ObservableObject {
         }
         self.local = local
         ymStatus = "Подключено"
+        // Обычно ответ плеера приходит за 3 мс. Если он завис (плеер был занят),
+        // неизвестно, в какой момент взята позиция, — такой замер пропускаем.
+        if readTime > 0.03 { slowReads += 1; return }
         defer { lastLocal = local }
 
         // Скорость, оставшаяся от прошлой подстройки (например, после вылета), возвращаем к обычной.
@@ -328,31 +345,58 @@ final class SyncEngine: ObservableObject {
                 guard local.status == "playing", L.status == "playing" else { driftMs = nil; return }
                 let localNow = local.position + (now - stamp) * rate
                 let drift = localNow - expected
-                driftMs = drift * 1000
-                if checkSeek, now - lastSeekAt > 1 {
+                diagRaw.append(drift)
+                sendDiag(peer: peer, now: now)
+
+                // Сразу после смены скорости или перемотки позиция в плеере на мгновение сбивается
+                // (до ~20 мс) — такие замеры не учитываем.
+                let settling = now - rateChangedAt < 1.5 || now - lastSeekAt < 1.5
+                if !settling { driftWindow.append((now, drift)) }
+                driftWindow.removeAll { now - $0.t > 1.6 }
+                let smooth = driftWindow.count >= 5 ? median(driftWindow.map(\.d)) : nil
+                if let smooth { driftMs = smooth * 1000 }
+
+                if checkCorrection, rate == 1, let smooth {
+                    // Поправка закончилась: всё, что осталось, — ошибка оценки потери при смене скорости.
+                    checkCorrection = false
+                    if abs(smooth) < 0.1 {
+                        rateShift = min(0.03, max(-0.06, rateShift + smooth * 0.7))
+                        UserDefaults.standard.set(rateShift, forKey: "rateShift")
+                    }
+                }
+                if checkSeek, let smooth {
                     // Учимся, насколько перемотка «опаздывает», чтобы следующая попадала точнее.
                     checkSeek = false
-                    if abs(drift) < 1.5 { seekLead = min(1.0, max(-0.3, seekLead - drift * 0.7)) }
+                    if abs(smooth) < 0.3 { seekLead = min(1.0, max(-0.3, seekLead - smooth * 0.7)) }
                 }
-                if abs(drift) > seekThreshold {
+
+                let bigGap = smooth.map { abs($0) > seekThreshold } ?? (abs(drift) > 1 && !settling)
+                if bigGap {
                     // Большой разрыв (старт трека, сбой сети) — прыгаем перемоткой.
                     if now - lastSeekAt > 2 {
                         await resetRate()
                         try await ym.seek(expected + seekLead)
                         lastSeekAt = Clock.now
+                        seeks += 1
+                        driftWindow.removeAll()
                         checkSeek = true
                     }
-                } else {
-                    // Малый разрыв — чуть ускоряемся или замедляемся, чтобы догнать за ~3 секунды.
-                    let tolerance = toleranceMs / 1000
-                    var target = rate
-                    if abs(drift) > tolerance {
-                        target = 1 - min(maxRateDelta, max(-maxRateDelta, drift / 3))
-                    } else if abs(drift) < tolerance / 2 {
-                        target = 1
-                    }
-                    if abs(target - rate) >= 0.002 || (target == 1 && rate != 1) {
-                        try await setRate(target)
+                } else if rate != 1 {
+                    // Идёт поправка: держим скорость, пока расчётное время не выйдет.
+                    // Но если уже догнали (или проскочили) — сразу возвращаем обычную скорость.
+                    let reached = smooth.map { s in
+                        abs(s) * 1000 < toleranceMs / 2 || (rate > 1 ? s > 0 : s < 0)
+                    } ?? false
+                    if now >= correctionEndsAt || reached { try await setRate(1) }
+                } else if let smooth, abs(smooth) * 1000 > toleranceMs, now - rateChangedAt > 2 {
+                    // Одна поправка = две смены скорости: выбрали скорость и время, потом вернули 1.
+                    // Сколько нужно наверстать: само расхождение плюс потеря в момент смены скорости.
+                    let needed = -smooth - rateShift
+                    if abs(needed) >= 0.003 {
+                        let delta = min(maxRateDelta, max(0.005, abs(needed) / 3))
+                        correctionEndsAt = now + abs(needed) / delta
+                        try await setRate(needed > 0 ? 1 + delta : 1 - delta)
+                        checkCorrection = true
                     }
                 }
             } else {
@@ -373,7 +417,26 @@ final class SyncEngine: ObservableObject {
         let r = (r * 1000).rounded() / 1000
         try await ym.setSpeed(r)
         rate = r
+        rateChangedAt = Clock.now
+        driftWindow.removeAll()
         UserDefaults.standard.set(r != 1, forKey: "rateTouched")
+    }
+
+    private func median(_ a: [Double]) -> Double {
+        let s = a.sorted()
+        return s.count % 2 == 1 ? s[s.count / 2] : (s[s.count / 2 - 1] + s[s.count / 2]) / 2
+    }
+
+    /// Раз в секунду отправляем ведущему сводку замеров (он пишет её в журнал).
+    private func sendDiag(peer: Peer, now: TimeInterval) {
+        guard now - lastDiag >= 1, !diagRaw.isEmpty else { return }
+        lastDiag = now
+        let ms = diagRaw.map { $0 * 1000 }
+        let line = String(format: "raw %.0f…%.0f smooth %@ rate %.3f shift %.0f rtt %.1f off %.1f seeks %d slow %d",
+                          ms.min()!, ms.max()!, driftMs.map { String(format: "%.0f", $0) } ?? "-",
+                          rate, rateShift * 1000, peer.bestRTT * 1000, peer.clockOffset * 1000, seeks, slowReads)
+        diagRaw.removeAll()
+        link.send(Message(kind: .diag, diag: line), to: peer)
     }
 
     private func resetRate() async {

@@ -3,7 +3,7 @@ import Network
 
 /// Сообщение между маками. Передаётся как JSON, по одному на строку.
 struct Message: Codable {
-    enum Kind: String, Codable { case hello, state, ping, pong, claim, update }
+    enum Kind: String, Codable { case hello, state, ping, pong, claim, update, diag }
     var kind: Kind
     var name: String?
     var peerId: String?
@@ -15,6 +15,7 @@ struct Message: Codable {
     var version: Int?
     var blob: Data?
     var sig: Data?
+    var diag: String?
 }
 
 @MainActor
@@ -32,7 +33,10 @@ final class Peer: Identifiable {
     /// Смещение часов: часы пира = наши часы + offset.
     var clockOffset: TimeInterval = 0
     var bestRTT: TimeInterval = .infinity
+    private var hasOffset = false
     private var samples: [(rtt: TimeInterval, offset: TimeInterval)] = []
+    /// Лучшие пинги за ~5 минут: эталон того, какой бывает сеть в хорошие моменты.
+    private var recentMins: [TimeInterval] = []
 
     init(connection: NWConnection) { self.connection = connection }
 
@@ -40,10 +44,27 @@ final class Peer: Identifiable {
         let rtt = t2 - t0
         guard rtt >= 0, rtt < 1 else { return }
         samples.append((rtt, t1 - (t0 + t2) / 2))
-        if samples.count > 15 { samples.removeFirst() }
-        let best = samples.min { $0.rtt < $1.rtt }!
-        clockOffset = best.offset
-        bestRTT = best.rtt
+        if samples.count > 60 { samples.removeFirst() }
+        // Берём медиану по самым быстрым пингам (у них меньше всего ошибка из-за Wi-Fi)…
+        let minRTT = samples.map(\.rtt).min()!
+        let good = samples.filter { $0.rtt <= minRTT * 1.3 + 0.001 }.map(\.offset).sorted()
+        let target = good[good.count / 2]
+        bestRTT = minRTT
+        recentMins.append(minRTT)
+        if recentMins.count > 300 { recentMins.removeFirst() }
+        // Если Wi-Fi сейчас заметно хуже обычного, пинги врут на половину своей задержки —
+        // держим прежнюю поправку, пока сеть не придёт в норму.
+        let normal = recentMins.min()!
+        if hasOffset, minRTT > normal * 1.5 + 0.002 { return }
+        // …и двигаем поправку медленно, не больше 0,5 мс за пинг: настоящие часы двух маков
+        // расходятся на доли миллисекунды в минуту, всё быстрее — шум Wi-Fi.
+        // Большой скачок (сон мака, перезапуск) принимаем сразу.
+        if !hasOffset || abs(target - clockOffset) > 0.05 {
+            clockOffset = target
+            hasOffset = true
+        } else {
+            clockOffset += max(-0.0005, min(0.0005, target - clockOffset))
+        }
     }
 
     func feed(_ data: Data) -> [Message] {
